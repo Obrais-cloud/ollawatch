@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""ollawatch — real-time terminal dashboard for multiple Ollama instances.
+
+Polls every host on a regular interval and prints a refreshing table with
+status, latency, installed model count, loaded models, and the running model's
+keep-alive timer. ANSI colors, no curses, no deps.
+
+  ollawatch --hosts http://127.0.0.1:11434,http://macstudio:11434
+  OLLAWATCH_HOSTS="..." ollawatch --interval 3
+  ollawatch --once          # one-shot snapshot (good for scripts)
+"""
+from __future__ import annotations
+import argparse, json, os, sys, time, urllib.request, urllib.error
+from concurrent.futures import ThreadPoolExecutor
+
+
+def http_json(url: str, timeout=4):
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return json.loads(r.read()), (time.time()-t0)*1000, None
+    except Exception as e:
+        return None, (time.time()-t0)*1000, e
+
+
+def short(name: str, w: int = 24) -> str:
+    return name if len(name) <= w else name[: w-1] + "…"
+
+
+def color(s: str, c: str) -> str:
+    cs = {"red":"31","green":"32","yellow":"33","cyan":"36","gray":"90","bold":"1"}
+    return f"\x1b[{cs[c]}m{s}\x1b[0m"
+
+
+def probe(host: str) -> dict:
+    host = host.rstrip("/")
+    tags, t_ms, err = http_json(host + "/api/tags")
+    ps, _, _ = http_json(host + "/api/ps") if tags is not None else (None, 0, None)
+    return {
+        "host": host,
+        "up": tags is not None,
+        "ms": t_ms,
+        "err": str(err)[:48] if err else "",
+        "installed": len((tags or {}).get("models", [])) if tags else 0,
+        "loaded": [m for m in (ps or {}).get("models", [])] if ps else [],
+    }
+
+
+def render(rows: list[dict], interval: float):
+    hdr = f"{'host':<32} {'status':<7} {'ms':>6} {'inst':>5} {'loaded':>6}  detail"
+    print(color(hdr, "bold"))
+    print("─" * (len(hdr) + 30))
+    for r in rows:
+        if r["up"]:
+            st = color("UP", "green")
+            loaded = r["loaded"]
+            n_loaded = len(loaded)
+            if loaded:
+                # show first model + how many more
+                first = short(loaded[0].get("name", "?"))
+                more = f" +{n_loaded-1}" if n_loaded > 1 else ""
+                detail = color(first + more, "cyan")
+            else:
+                detail = color("idle", "gray")
+            ms = f"{r['ms']:.0f}"
+        else:
+            st = color("DOWN", "red"); ms = "—"; n_loaded = 0
+            detail = color(r["err"] or "no response", "gray")
+        print(f"{short(r['host'],32):<32} {st:<16} {ms:>6} {r['installed']:>5} {n_loaded:>6}  {detail}")
+    print(color(f"\nrefreshed {time.strftime('%H:%M:%S')} · interval={interval:.1f}s · Ctrl-C to quit",
+                "gray"))
+
+
+def cmd_run(a):
+    hosts_arg = a.hosts or os.environ.get("OLLAWATCH_HOSTS", "http://127.0.0.1:11434")
+    hosts = [h.strip() for h in hosts_arg.split(",") if h.strip()]
+    if not hosts:
+        print("--hosts requerido", file=sys.stderr); return 1
+    once = a.once
+    while True:
+        with ThreadPoolExecutor(max_workers=len(hosts)) as ex:
+            rows = list(ex.map(probe, hosts))
+        if not once:
+            sys.stdout.write("\x1b[2J\x1b[H")   # clear screen
+        render(rows, a.interval)
+        if once: return 0
+        try: time.sleep(a.interval)
+        except KeyboardInterrupt: print("\nbye"); return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="ollawatch", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--hosts", default=None, help="csv ($OLLAWATCH_HOSTS)")
+    p.add_argument("--interval", type=float, default=2.0)
+    p.add_argument("--once", action="store_true", help="single snapshot then exit")
+    p.set_defaults(f=cmd_run)
+    return p.parse_args(argv).f(p.parse_args(argv)) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
